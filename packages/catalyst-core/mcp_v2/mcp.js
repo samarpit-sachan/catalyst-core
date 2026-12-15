@@ -71,6 +71,10 @@ const dbMissing = !fs.existsSync(DB_PATH)
 const dbEmpty = !dbMissing && fs.statSync(DB_PATH).size === 0
 
 if (dbMissing || dbEmpty) {
+    // stdout is the JSON-RPC channel: setup's progress output must go to stderr or a
+    // strict client sees non-protocol lines before the first response.
+    // (setup.js keeps logging after require() returns, so this is not restored.)
+    console.log = (...a) => console.error(...a)
     try {
         require("./setup")
     } catch (setupErr) {
@@ -186,6 +190,11 @@ const RUNTIME_SCOPE_SIGNALS =
 // The model already chose these tools, so the out-of-scope gate never rejects them.
 const GATE_EXEMPT_TOOLS = new Set(["plan_browser_debug", "performance_check"])
 
+// "What is LCP?" asks for an explanation; it must not get a measuring plan. A question
+// stays with guidance unless it also points at something to measure or analyse.
+const EXPLAIN_QUESTION = /^\s*(what\s+(is|are|does)|explain|how\s+does)\b/i
+const MEASURE_SIGNALS = /\b(report|results?|benchmark\w*|measure|compare|analy[sz]e|audit|score|my|our|this|attached|slow)\b|\.json\b|https?:\/\//i
+
 function classifyIntent(query) {
     const intents = []
     for (const [intent, pattern] of Object.entries(INTENT_PATTERNS)) {
@@ -195,6 +204,15 @@ function classifyIntent(query) {
     if (intents[0] === "guidance" && intents.includes("browser") && !CONCEPTUAL_QUERY.test(query)) {
         intents.splice(intents.indexOf("browser"), 1)
         intents.unshift("browser")
+    }
+    if (
+        intents[0] === "performance" &&
+        intents.includes("guidance") &&
+        EXPLAIN_QUESTION.test(query) &&
+        !MEASURE_SIGNALS.test(query)
+    ) {
+        intents.splice(intents.indexOf("guidance"), 1)
+        intents.unshift("guidance")
     }
     const primary = intents[0] || "unknown"
     return {
@@ -769,7 +787,7 @@ const TOOLS = [
     {
         name: "plan_browser_debug",
         description:
-            "Use when something is visibly wrong in the RUNNING app: a widget is empty or shows 'undefined', console errors, hydration warnings, a blank page, a click that does nothing, works on refresh but not after navigating, broken layout, or a slow page. Also when the developer pastes a localhost URL or a runtime error. Returns a Catalyst-specific debugging playbook: directions for collecting browser evidence (Chrome DevTools MCP preferred; the app's get_runtime_snapshot WebMCP tool first if exposed), project facts (route, component file, dev-server state), static findings from source, code steps and verify checks. Not for performance numbers — use performance_check.",
+            "Use when something is visibly wrong in the RUNNING app: a widget is empty or shows 'undefined', console errors, hydration warnings, a blank page, a click that does nothing, works on refresh but not after navigating, or a broken layout. For a slow page call performance_check first (numbers), then this tool with the SLOW_PAGE playbook if the numbers do not explain it. Also when the developer pastes a localhost URL or a runtime error. Returns a Catalyst-specific debugging playbook: directions for collecting browser evidence (Chrome DevTools MCP preferred; the app's get_runtime_snapshot WebMCP tool first if exposed), project facts (route, component file, dev-server state), static findings from source, code steps and verify checks. Not for performance numbers — use performance_check.",
         inputSchema: {
             type: "object",
             properties: {

@@ -1,4 +1,5 @@
 "use strict"
+const { isThirdParty } = require("./party")
 
 /**
  * Lighthouse JSON (LHR) → normalized report.
@@ -8,7 +9,8 @@
  */
 
 const AUDITS = {
-    ttfb: "server-response-time",
+    // server-response-time excludes redirects and connection setup, so it is only a fallback.
+    server_response: "server-response-time",
     fcp: "first-contentful-paint",
     lcp: "largest-contentful-paint",
     cls: "cumulative-layout-shift",
@@ -70,6 +72,7 @@ function fromLighthouse(lhr, opts = {}) {
 
     const items = (audits[AUDITS.network] && audits[AUDITS.network].details && audits[AUDITS.network].details.items) || null
     let jsKb = null
+    let thirdPartyJsKb = null
     let requests = null
     let largest = []
     if (items) {
@@ -77,10 +80,21 @@ function fromLighthouse(lhr, opts = {}) {
         jsKb = Math.round(
             items.filter((i) => i.resourceType === "Script").reduce((s, i) => s + (i.transferSize || 0), 0) / 1024
         )
+        const pageUrl = lhr.finalDisplayedUrl || lhr.finalUrl || lhr.requestedUrl || null
+        thirdPartyJsKb = Math.round(
+            items
+                .filter((i) => i.resourceType === "Script" && isThirdParty(i.url, pageUrl))
+                .reduce((s, i) => s + (i.transferSize || 0), 0) / 1024
+        )
         largest = [...items]
             .sort((a, b) => (b.transferSize || 0) - (a.transferSize || 0))
             .slice(0, 5)
-            .map((i) => ({ url: i.url, type: String(i.resourceType || "").toLowerCase(), kb: Math.round((i.transferSize || 0) / 1024) }))
+            .map((i) => ({
+                url: i.url,
+                type: String(i.resourceType || "").toLowerCase(),
+                kb: Math.round((i.transferSize || 0) / 1024),
+                third_party: isThirdParty(i.url, pageUrl),
+            }))
     } else {
         notes.push("network-requests audit missing: js_kb, requests and largest_assets are null.")
     }
@@ -89,8 +103,18 @@ function fromLighthouse(lhr, opts = {}) {
     const url = lhr.finalDisplayedUrl || lhr.finalUrl || lhr.requestedUrl || null
     const formFactor = lhr.configSettings && lhr.configSettings.formFactor
 
+    // TTFB: the LCP breakdown's first phase runs from navigation start (redirects and
+    // connection setup included). server-response-time starts after those, so it can
+    // under-report a slow page (200 ms vs 2200 ms); use it only when no breakdown exists.
+    const phases = lcpPhases(audits, notes)
+    let ttfb = phases.ttfb
+    if (ttfb == null) {
+        ttfb = num(audits[AUDITS.server_response])
+        if (ttfb != null) notes.push("ttfb comes from server-response-time, which excludes redirects and connection setup; it can under-report.")
+    }
+
     for (const [k, id] of Object.entries(AUDITS)) {
-        if (["network", "lcp_element", "transfer_bytes"].includes(k)) continue
+        if (["network", "lcp_element", "transfer_bytes", "server_response"].includes(k)) continue
         if (!audits[id]) notes.push(`audit '${id}' missing: ${k} is null.`)
     }
 
@@ -109,14 +133,15 @@ function fromLighthouse(lhr, opts = {}) {
         profile: formFactor === "desktop" ? "desktop" : formFactor === "mobile" ? "mobile" : null,
         runs: 1,
         metrics: {
-            ttfb: num(audits[AUDITS.ttfb]),
+            ttfb,
             fcp: num(audits[AUDITS.fcp]),
             lcp: num(audits[AUDITS.lcp]),
-            lcp_phases: lcpPhases(audits, notes),
+            lcp_phases: phases,
             cls: num(audits[AUDITS.cls]),
             tbt: num(audits[AUDITS.tbt]),
             inp: null,
             js_kb: jsKb,
+            third_party_js_kb: thirdPartyJsKb,
             transfer_kb: bytes == null ? null : Math.round(bytes / 1024),
             requests,
         },

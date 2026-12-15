@@ -82,7 +82,8 @@ async function planStage(args, ctx) {
     // Expand routes: "all" = every static route; dynamic routes need sample values.
     let requested = args.routes
     if (requested === "all" || requested == null) {
-        requested = ctx.routes.map((r) => r.path).filter((p) => !p.includes(":"))
+        // dynamic (:id) and catch-all (*) routes are not measurable URLs.
+        requested = ctx.routes.map((r) => r.path).filter((p) => !p.includes(":") && !p.includes("*"))
         if (!requested.length) requested = ["/"]
     } else if (typeof requested === "string") {
         requested = [requested]
@@ -92,7 +93,7 @@ async function planStage(args, ctx) {
     const targets = []
     for (const r of requested) {
         const filled = fillParams(r, (args.route_params || {})[r])
-        if (filled.includes(":")) needsSampleValues.push(r)
+        if (filled.includes(":") || filled.includes("*")) needsSampleValues.push(r)
         else targets.push({ route: r, path: filled })
     }
 
@@ -104,6 +105,9 @@ async function planStage(args, ctx) {
     else if (probe.mode === "dev") {
         checks.build = "dev"
         checks.warnings.push(_protocol.build_check.dev_warning)
+        checks.warnings.push(
+            "Dev servers ship hundreds of unbundled modules: apply CPU throttling only. Slow 4G network throttling can make the page load time out."
+        )
     } else checks.build = "prod"
 
     const plan = []
@@ -125,7 +129,7 @@ async function planStage(args, ctx) {
         label: args.label || null,
         checks,
         requires: _requires,
-        protocol: { collect_rules: _protocol.collect_rules, observer_note: _protocol.observer_note, budgets_note: _protocol.budgets_note },
+        protocol: { collect_rules: _protocol.collect_rules, chrome_devtools_notes: _protocol.chrome_devtools_notes, observer_note: _protocol.observer_note, budgets_note: _protocol.budgets_note },
         metrics: _protocol.metrics,
         plan,
         needs_sample_values: needsSampleValues,
@@ -161,18 +165,67 @@ function pathnameOf(u) {
     }
 }
 
+/** does this URL point at the local project (relative paths count)? */
+function isLocalUrl(u, ctx) {
+    if (!u) return true
+    try {
+        return ctx.localHosts.has(new URL(u).hostname)
+    } catch {
+        return u.startsWith("/")
+    }
+}
+
 /** project facts that recipes can use (`fact` conditions). */
-function factsFor(report, ctx, siblings) {
-    const pathname = pathnameOf(report.url)
-    const match = pathname ? matchRoute(pathname, ctx.routes) : null
+function factsFor(report, ctx, siblings, explicitRoute) {
+    const pathname = explicitRoute || pathnameOf(report.url)
+    // A report for another site is not attributed to this project's routes, unless the
+    // caller names the project route it belongs to (`route`), e.g. a deployed-site report.
+    const match = pathname && (explicitRoute || isLocalUrl(report.url, ctx)) ? matchRoute(pathname, ctx.routes) : null
     const route = match ? match.route : null
-    const lab = siblings.find((r) => r !== report && r.kind === "lab" && typeof (r.metrics || {}).lcp === "number")
+    // The lab report must be for the same page as the field report.
+    const lab = siblings.find(
+        (r) =>
+            r !== report &&
+            r.kind === "lab" &&
+            typeof (r.metrics || {}).lcp === "number" &&
+            pathname != null &&
+            pathnameOf(r.url) === pathname
+    )
     return {
         route: route ? route.path : null,
-        component_file: route ? route.componentFile : null,
+        // at a layout's own path the page is its index child (same rule as plan_browser_debug).
+        component_file: route ? (route.indexComponentFile && route.path === pathname ? route.indexComponentFile : route.componentFile) : null,
         route_uses_split: route ? routeUsesSplit(ctx, route.path) : null,
         lab_lcp_good: lab ? rate("lcp", lab.metrics.lcp, thresholds()) === "good" : null,
     }
+}
+
+/**
+ * the earlier report to compare `after` with: same kind, same profile and the same
+ * page. When either side has no URL, a single candidate of the same kind and profile
+ * is accepted; anything ambiguous returns null rather than pairing unrelated pages.
+ */
+/** host + path, so https://www.1mg.com/ and https://catalyst.1mg.com/ are different pages. */
+function pageKey(u) {
+    if (!u) return null
+    try {
+        const x = new URL(u)
+        return x.host + x.pathname.replace(/\/$/, "")
+    } catch {
+        return u.startsWith("/") ? u.split("?")[0].replace(/\/$/, "") : null
+    }
+}
+
+function pickBefore(candidates, after) {
+    const sameKind = candidates.filter((x) => x.kind === after.kind && x.profile === after.profile)
+    const wanted = pageKey(after.url)
+    if (wanted != null) {
+        const same = sameKind.filter((x) => pageKey(x.url) === wanted)
+        if (same.length) return same[0]
+        const noUrl = sameKind.filter((x) => pageKey(x.url) == null)
+        return noUrl.length === 1 ? noUrl[0] : null
+    }
+    return sameKind.length === 1 ? sameKind[0] : null
 }
 
 function analyzeStage(args, ctx) {
@@ -180,16 +233,18 @@ function analyzeStage(args, ctx) {
     const loaded = loadReports(args.report_path != null ? args.report_path : args.report, ctx, opts)
     if (loaded.error) return { stage: "analyze", error: loaded.error }
 
+    // `build` describes how the LAB run was served. Field data is always real users
+    // on the deployed site, so an override never changes it.
     const reports = loaded.reports.map((r) => ({
         ...r,
-        build: args.build || r.build || "unknown",
+        build: r.kind === "field" ? r.build || "prod" : args.build || r.build || "unknown",
         url: r.url || args.url || (args.route ? ctx.baseUrl + args.route : null),
         metrics: { ...(r.metrics || {}) },
     }))
 
     const notes = []
     const results = reports.map((report) => {
-        const facts = factsFor(report, ctx, reports)
+        const facts = factsFor(report, ctx, reports, args.route ? String(args.route) : null)
         const findings = runRecipes(report, _recipes, thresholds(), facts, ctx.generation)
         const ratings = {}
         for (const k of [...CORE_METRICS, "inp"]) {
@@ -198,15 +253,45 @@ function analyzeStage(args, ctx) {
         }
         if (report.kind === "field") notes.push(`${report.url || "report"}: field data (real users, 75th percentile).`)
         for (const n of report.notes || []) notes.push(n)
+        // The report's own largest assets answer "which scripts?" so the agent isn't asked again.
+        const assets = Array.isArray(report.largest_assets) ? report.largest_assets : []
+        if (assets.length) {
+            for (const f of findings) {
+                if (["js_kb", "transfer_kb", "requests"].includes(f.metric)) {
+                    // a JS finding lists scripts only (not images or <link> preloads)
+                    const scripts = assets.filter((a) => a.type === "script")
+                    const pick = f.metric === "js_kb" && scripts.length ? scripts : assets
+                    f.evidence = { largest_assets: pick.slice(0, 5) }
+                    f.evidence_needed = null
+                }
+            }
+        }
+        // A rated-poor metric with no finding must say why, not just look fine.
+        const covered = new Set(findings.map((f) => f.metric).filter(Boolean))
+        const unexplained = Object.entries(ratings)
+            .filter(([k, v]) => v.rating !== "good" && !covered.has(k))
+            .map(([k, v]) => ({
+                metric: k,
+                rating: v.rating,
+                reason:
+                    report.build === "dev"
+                        ? "Timing and size findings are skipped on a dev build. Re-measure on a production build (npm run build && npm run serve)."
+                        : "No recipe covers this value yet.",
+            }))
+        // findings: [] must not read as "clean" when nothing was measured.
+        const measured = Object.keys(ratings).length > 0
+        if (!measured) notes.push(`${report.url || "report"}: no core metric has a value, so there is nothing to rate. This is an incomplete measurement, not a clean result.`)
         return {
             source: report.source,
             kind: report.kind,
             build: report.build,
             url: report.url,
             profile: report.profile,
+            status: measured ? "measured" : "no_metrics",
             ratings,
             facts,
             findings,
+            unexplained,
             missing_metrics: missingMetrics(report),
         }
     })
@@ -230,11 +315,30 @@ function analyzeStage(args, ctx) {
         const before = loadReports(args.compare_with, ctx, opts)
         if (before.error) notes.push(`compare_with ignored: ${before.error}`)
         else {
-            deltaOut = reports.map((after) => {
-                const b =
-                    before.reports.find((x) => x.kind === after.kind && x.profile === after.profile) || before.reports[0]
-                return { url: after.url, profile: after.profile, kind: after.kind, metrics: delta(b, after, thresholds()) }
-            })
+            deltaOut = []
+            for (const after of reports) {
+                const b = pickBefore(before.reports, after)
+                if (!b) {
+                    notes.push(
+                        `compare_with: no earlier ${after.kind} report for ${after.url || "this page"}${after.profile ? ` (${after.profile})` : ""}; no delta.`
+                    )
+                    continue
+                }
+                // Different tools measure differently (throttling, device, cache), so a delta
+                // across them is descriptive, not proof of a change.
+                const caveats = []
+                if (b.source !== after.source) caveats.push(`different tools (${b.source} vs ${after.source})`)
+                if ((b.build || "unknown") !== (after.build || "unknown")) caveats.push(`different builds (${b.build} vs ${after.build})`)
+                if (!after.profile) caveats.push("profile unknown")
+                deltaOut.push({
+                    url: after.url,
+                    profile: after.profile,
+                    kind: after.kind,
+                    comparable: caveats.length === 0,
+                    caveat: caveats.length ? `Not a like-for-like comparison: ${caveats.join("; ")}. Treat the change as descriptive, not as proof of an improvement.` : null,
+                    metrics: delta(b, after, thresholds()),
+                })
+            }
         }
     }
 
@@ -255,4 +359,4 @@ function analyzeStage(args, ctx) {
     }
 }
 
-module.exports = { init, handle_performance_check }
+module.exports = { init, handle_performance_check, pickBefore }
